@@ -252,119 +252,155 @@ keep_ssh_alive() {
 }
 
 optimize_tcp() {
-    local sysctl_conf="/etc/sysctl.conf"
-    if [[ -f /etc/debian_version ]]; then
-        local debian_ver=$(awk -F. '{print $1}' /etc/debian_version)
-        if [[ "$debian_ver" =~ ^[0-9]+$ ]] && (( debian_ver >= 13 )); then
-            sysctl_conf="/etc/sysctl.d/99-custom.conf"
-            echo "Detected Debian $debian_ver or higher, using $sysctl_conf instead of /etc/sysctl.conf"
-            if [[ ! -f "$sysctl_conf" ]]; then
-                echo "# Custom sysctl settings" > "$sysctl_conf"
-            fi
-        fi
-    fi
-    
-    local current_bbr_status=$(sysctl net.ipv4.tcp_congestion_control | awk '{print $3}')
+    local bbr_conf="/etc/sysctl.d/99-tcp-bbr.conf"
+    local buf_conf="/etc/sysctl.d/99-tcp-buffer.conf"
 
-    if [[ "$current_bbr_status" == "bbr" ]]; then
-        yellow "TCP BBR has already been enabled."
+    mkdir -p /etc/sysctl.d
+
+    # 1. Check and enable TCP BBR + fq qdisc
+    local current_cc current_qdisc
+    current_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    current_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
+
+    if [[ "$current_cc" == "bbr" && "$current_qdisc" == "fq" ]]; then
+        yellow "TCP BBR and fq qdisc are already enabled."
     else
-        local kernel_version=$(uname -r | cut -d- -f1)
-        if [[ "$(echo -e "${kernel_version}\n4.9" | sort -rV | head -n 1)" != "${kernel_version}" ]]; then
-            red "Your kernel version is lower than 4.9. Please upgrade the kernel first."
-            return
+        modprobe tcp_bbr 2>/dev/null || true
+        if ! grep -qw "bbr" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+            red "Current kernel ($(uname -r)) does not support TCP BBR. Please upgrade the kernel first."
+            return 1
         fi
 
-        echo "Enabling TCP BBR..."
-        sed -i '/^net\.core\.default_qdisc/d' "$sysctl_conf"
-        sed -i '/^net\.ipv4\.tcp_congestion_control/d' "$sysctl_conf"
-        echo "net.core.default_qdisc = fq" >> "$sysctl_conf"
-        echo "net.ipv4.tcp_congestion_control = bbr" >> "$sysctl_conf"
-        sysctl -p $sysctl_conf >/dev/null 2>&1
+        echo "Enabling TCP BBR and fq qdisc..."
+        cat > "$bbr_conf" <<'EOF'
+# Managed by optimize_tcp: BBR & Fair Queueing
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
 
-        local new_bbr_status=$(sysctl net.ipv4.tcp_congestion_control | awk '{print $3}')
-        if [[ "$new_bbr_status" == "bbr" ]]; then
+        if ! sysctl -p "$bbr_conf" >/dev/null 2>&1; then
+            red "Failed to apply $bbr_conf."
+            return 1
+        fi
+
+        if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]]; then
             green "TCP BBR has been successfully enabled."
         else
             red "Failed to enable TCP BBR."
-            return
+            return 1
         fi
     fi
 
-    if ! confirm "Do you want to optimize TCP buffer settings? (y/n, default y): "; then
-        yellow "Skipped TCP buffer optimization."
-        return
+    # Apply fq immediately on the default egress interface
+    if command -v tc >/dev/null 2>&1 && command -v ip >/dev/null 2>&1; then
+        local default_iface
+        default_iface=$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')
+        if [[ -n "$default_iface" ]]; then
+            if ! tc qdisc show dev "$default_iface" 2>/dev/null | grep -q 'qdisc fq '; then
+                if tc qdisc replace dev "$default_iface" root fq 2>/dev/null; then
+                    green "Applied fq qdisc immediately on interface: $default_iface"
+                else
+                    yellow "Could not replace qdisc on $default_iface live; fq will take effect after reboot."
+                fi
+            fi
+        fi
     fi
 
+    # 2. Balanced TCP buffer tuning (throughput vs. retransmission)
+    if ! confirm "Do you want to optimize TCP buffer settings? (y/n, default y): "; then
+        yellow "Skipped TCP buffer optimization."
+        return 0
+    fi
+
+    # Set tcp_adv_win_scale=2 only on kernels < 6.6 (deprecated in >= 6.6)
+    local kernel_ver adv_win_scale_line=""
+    kernel_ver=$(uname -r | grep -oE '^[0-9]+\.[0-9]+')
+    if [[ -n "$kernel_ver" ]] && [[ "$(printf '%s\n6.6\n' "$kernel_ver" | sort -V | head -n 1)" != "6.6" ]]; then
+        adv_win_scale_line="net.ipv4.tcp_adv_win_scale = 2"
+    fi
+
+    local mem_mb
+    mem_mb=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo)
+
     echo
-    echo "TCP buffer size is typically calculated based on the Bandwidth-Delay Product (BDP):"
-    echo "  BDP = Bandwidth (bits/sec) × RTT (sec) ÷ 8"
-    echo "For example, 1Gbps bandwidth with 200ms RTT gives:"
-    echo "  1,000,000,000 × 0.2 ÷ 8 = 25MB"
+    echo "Kernel: $(uname -r) | RAM: ${mem_mb}MB"
     echo
-    echo "Recommended profiles for 1Gbps bandwidth:"
-    echo " 1) 40ms latency  → Max buffer: 8MB"
-    echo " 2) 80ms latency  → Max buffer: 16MB"
-    echo " 3) 120ms latency → Max buffer: 24MB"
-    echo " 4) 160ms latency → Max buffer: 32MB"
-    echo " 5) 200ms latency → Max buffer: 40MB"
-    echo " 6) Manual input"
+    echo "Choose a balanced profile (Throughput vs. Retransmission):"
+    echo " 1)  8MB - Stability-first: low RTT (<80ms) or congested/lossy routes"
+    echo " 2) 16MB - Balanced (recommended): general high-RTT (100-200ms) & low-RAM VPS"
+    echo " 3) 24MB - Higher throughput: clean high-RTT routes (150-200ms)"
+    echo " 4) 32MB - High-speed 1Gbps: low-loss high-RTT routes (160-200ms)"
+    echo " 5) 48MB - Max throughput: clean links targeting full 1Gbps+ single-stream"
+    echo " 6) Manual input (4M - 128M)"
     echo " 0) Cancel"
     echo
-    echo "* Note: tcp_adv_win_scale is set to 1"
-    echo "  Actual TCP window ≈ Max buffer / 2"
     read -rp "Choose an option [0-6]: " choice
 
-    local rmem_max wmem_max tcp_rmem tcp_wmem max_mb max_bytes
+    local max_mb max_bytes
     case "$choice" in
-        1) max_bytes=8388608 ;;
-        2) max_bytes=16777216 ;;
-        3) max_bytes=25165824 ;;
-        4) max_bytes=33554432 ;;
-        5) max_bytes=41943040 ;;
+        1) max_mb=8 ;;
+        2) max_mb=16 ;;
+        3) max_mb=24 ;;
+        4) max_mb=32 ;;
+        5) max_mb=48 ;;
         6)
             while true; do
-                read -rp "Enter max TCP buffer size (e.g. 32M): " input
+                read -rp "Enter max TCP buffer size (4M - 128M, e.g. 16M): " input
                 if [[ "$input" =~ ^([0-9]+)[Mm]$ ]]; then
                     max_mb="${BASH_REMATCH[1]}"
-                    max_bytes=$((max_mb * 1024 * 1024))
-                    break
-                else
-                    echo "Invalid format. Please enter a number followed by 'M', e.g. 16M, 32M."
+                    if (( max_mb >= 4 && max_mb <= 128 )); then
+                        break
+                    fi
                 fi
-            done ;;
-        0) yellow "Cancelled TCP buffer optimization."; return ;;
-        *) red "Invalid selection."; return ;;
+                echo "Invalid value. Enter a number between 4M and 128M."
+            done
+            ;;
+        0) yellow "Cancelled TCP buffer optimization."; return 0 ;;
+        *) red "Invalid selection."; return 1 ;;
     esac
 
-    rmem_max=$max_bytes
-    wmem_max=$max_bytes
-    tcp_rmem="4096 87380 $max_bytes"
-    tcp_wmem="4096 16384 $max_bytes"
+    if (( mem_mb <= 1024 && max_mb > 32 )); then
+        yellow "Note: ${max_mb}MB on ${mem_mb}MB RAM may increase retransmissions or hit tcp_mem pressure under high concurrency."
+        if ! confirm "Continue anyway? (y/n): "; then
+            yellow "Cancelled TCP buffer optimization."
+            return 0
+        fi
+    fi
 
-    sed -i '/# BEGIN: Optimized TCP buffer/,/# END: Optimized TCP buffer/d' "$sysctl_conf"
+    max_bytes=$((max_mb * 1024 * 1024))
 
-    echo "Applying changes to: $sysctl_conf"
-    sed -i '/^net\.core\.\(rmem_max\|wmem_max\)[[:space:]]*=.*/s/^/#/' "$sysctl_conf"
-    sed -i '/^net\.ipv4\.\(tcp_rmem\|tcp_wmem\|tcp_sack\|tcp_timestamps\|tcp_window_scaling\|tcp_adv_win_scale\)[[:space:]]*=.*/s/^/#/' "$sysctl_conf"
-
+    echo "Writing configuration to: $buf_conf"
     {
-        echo "# BEGIN: Optimized TCP buffer"
+        echo "# Managed by optimize_tcp: Balanced Throughput & Low-Retransmit (${max_mb}MB)"
         echo "net.ipv4.tcp_sack = 1"
-        echo "net.ipv4.tcp_fack = 1"
+        echo "net.ipv4.tcp_dsack = 1"
         echo "net.ipv4.tcp_timestamps = 1"
-        echo "net.ipv4.tcp_mtu_probing = 1"
         echo "net.ipv4.tcp_window_scaling = 1"
-        echo "net.ipv4.tcp_adv_win_scale = 1"
         echo "net.ipv4.tcp_moderate_rcvbuf = 1"
-        echo "net.core.rmem_max = $rmem_max"
-        echo "net.core.wmem_max = $wmem_max"
-        echo "net.ipv4.tcp_rmem = $tcp_rmem"
-        echo "net.ipv4.tcp_wmem = $tcp_wmem"
-        echo "# END: Optimized TCP buffer"
-    } >> "$sysctl_conf"
+        if [[ -n "$adv_win_scale_line" ]]; then
+            echo "$adv_win_scale_line"
+        fi
+        echo "net.ipv4.tcp_mtu_probing = 1"
+        echo "net.ipv4.tcp_slow_start_after_idle = 0"
+        echo "net.ipv4.tcp_notsent_lowat = 131072"
+        echo "net.ipv4.tcp_fastopen = 3"
+        echo ""
+        echo "net.core.netdev_max_backlog = 8192"
+        echo "net.core.somaxconn = 4096"
+        echo "net.ipv4.tcp_max_syn_backlog = 4096"
+        echo ""
+        echo "net.core.rmem_max = $max_bytes"
+        echo "net.core.wmem_max = $max_bytes"
+        echo "net.ipv4.tcp_rmem = 4096 131072 $max_bytes"
+        echo "net.ipv4.tcp_wmem = 4096 65536 $max_bytes"
+    } > "$buf_conf"
 
-    sysctl -p "$sysctl_conf" && green "TCP buffer settings applied successfully."
+    if sysctl -p "$buf_conf"; then
+        green "TCP buffer settings (${max_mb}MB) applied successfully."
+    else
+        red "Failed to apply TCP buffer settings."
+        return 1
+    fi
 }
 
 set_timezone() {
