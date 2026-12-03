@@ -280,7 +280,7 @@ optimize_tcp() {
         sed -i '/^net\.ipv4\.tcp_congestion_control/d' "$sysctl_conf"
         echo "net.core.default_qdisc = fq" >> "$sysctl_conf"
         echo "net.ipv4.tcp_congestion_control = bbr" >> "$sysctl_conf"
-        sysctl -p >/dev/null 2>&1
+        sysctl -p $sysctl_conf >/dev/null 2>&1
 
         local new_bbr_status=$(sysctl net.ipv4.tcp_congestion_control | awk '{print $3}')
         if [[ "$new_bbr_status" == "bbr" ]]; then
